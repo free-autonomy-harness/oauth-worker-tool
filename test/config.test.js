@@ -117,6 +117,98 @@ test("wrangler.toml contains no secret assignments", () => {
   );
 });
 
+// C1-C5: exactly one RATE_LIMITER ratelimits block, after [vars], with a
+// strictly formatted namespace_id and numeric limit/period, and no other
+// keys. Only active (non-comment) lines are considered, and headers are
+// counted as whole lines, so a comment mentioning the block is not a block.
+test("wrangler.toml declares exactly one RATE_LIMITER ratelimits block after [vars]", () => {
+  const blockIndexes = activeLines
+    .map((line, index) => (line.trim() === "[[ratelimits]]" ? index : -1))
+    .filter((index) => index >= 0);
+
+  // C1: exactly one block header, with exactly one RATE_LIMITER name inside.
+  assert.equal(blockIndexes.length, 1);
+  const blockIndex = blockIndexes[0];
+
+  const region = [];
+  for (let index = blockIndex + 1; index < activeLines.length; index++) {
+    const trimmed = activeLines[index].trim();
+    if (trimmed.startsWith("[") && trimmed !== "[ratelimits.simple]") {
+      break;
+    }
+    region.push(activeLines[index]);
+  }
+  const regionText = region.join("\n");
+
+  const nameLines = region.filter((line) => /^\s*name\s*=/.test(line));
+  assert.equal(nameLines.length, 1);
+  assert.match(regionText, /^\s*name\s*=\s*"RATE_LIMITER"\s*$/m);
+
+  // C2: namespace_id (quotes allowed) is a positive safe integer other than
+  // the documentation example 1001.
+  const namespaceMatch = regionText.match(
+    /^\s*namespace_id\s*=\s*"?([0-9]+)"?\s*$/m,
+  );
+  assert.ok(namespaceMatch, "ratelimits block must set namespace_id");
+  const namespaceId = namespaceMatch[1];
+  assert.match(namespaceId, /^[1-9]\d*$/);
+  assert.ok(Number.isSafeInteger(Number(namespaceId)));
+  assert.ok(Number(namespaceId) > 0);
+  assert.notEqual(Number(namespaceId), 1001);
+
+  // C3: limit/period are unquoted TOML numbers with the exact pinned values.
+  // The leading \s* matters: the canonical block indents these keys.
+  for (const [key, expected] of [
+    ["limit", "20"],
+    ["period", "60"],
+  ]) {
+    const match = regionText.match(new RegExp(`^\\s*${key}\\s*=\\s*(\\d+)\\s*$`, "m"));
+    assert.ok(match, `ratelimits.simple must set ${key} as a number`);
+    assert.equal(match[1], expected);
+    assert.equal(Number(match[1]), Number(expected));
+  }
+
+  // C4: the block sits after ALLOWED_ORIGIN, and [vars] still contains
+  // exactly that one variable (no key was swallowed into the block).
+  const varsIndex = activeLines.findIndex((line) => line.trim() === "[vars]");
+  assert.ok(varsIndex >= 0 && varsIndex < blockIndex);
+  const varsKeys = activeLines
+    .slice(varsIndex + 1, blockIndex)
+    .map((line) => line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/))
+    .filter(Boolean)
+    .map((match) => match[1]);
+  assert.deepEqual(varsKeys, ["ALLOWED_ORIGIN"]);
+  assert.ok(blockIndex > varsIndex);
+
+  // C5: allowlist only - the two headers and the four known keys, in order;
+  // no secrets or extra settings anywhere in the block.
+  const headerLines = [
+    "[[ratelimits]]",
+    ...region
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("[")),
+  ];
+  assert.deepEqual(headerLines, ["[[ratelimits]]", "[ratelimits.simple]"]);
+  const blockKeys = region
+    .map((line) => line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/))
+    .filter(Boolean)
+    .map((match) => match[1]);
+  assert.deepEqual(blockKeys, ["name", "namespace_id", "limit", "period"]);
+  assert.doesNotMatch(regionText, /(SECRET|TOKEN|PASSWORD|PRIVATE_KEY)/);
+});
+
+// C6: the pre-existing pins (production origin, compatibility date,
+// workers_dev, gitignore coverage) are unchanged by the ratelimits block.
+test("existing wrangler.toml pins remain intact alongside the ratelimits block", () => {
+  assert.equal(quotedValue("ALLOWED_ORIGIN"), PRODUCTION_ORIGIN);
+  assert.match(quotedValue("compatibility_date"), /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(active, /^workers_dev\s*=\s*true\s*$/m);
+
+  const gitignore = readFileSync(new URL(".gitignore", root), "utf8");
+  assert.match(gitignore, /^\.dev\.vars\s*$/m);
+  assert.match(gitignore, /^\.wrangler\/\s*$/m);
+});
+
 test("local secret and Wrangler state files are gitignored", () => {
   const gitignore = readFileSync(new URL(".gitignore", root), "utf8");
   assert.match(gitignore, /^\.dev\.vars\s*$/m);

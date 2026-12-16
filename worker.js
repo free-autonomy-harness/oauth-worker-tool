@@ -128,6 +128,153 @@ function serverMisconfigured() {
   );
 }
 
+// Canonical dotted-quad only: four decimal octets in 0-255, with no leading
+// zeroes except a bare "0".
+function canonicalIpv4(value) {
+  const parts = value.split(".");
+  if (parts.length !== 4) {
+    return null;
+  }
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) {
+      return null;
+    }
+  }
+  return parts.join(".");
+}
+
+// Expands one side of an IPv6 address to hextets. A dotted-quad may appear
+// only as the very last token (when allowDottedQuadAtEnd) and counts as two
+// hextets; empty or non-hex tokens are rejected.
+function ipv6SideToHextets(tokens, allowDottedQuadAtEnd) {
+  const hextets = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token.includes(".")) {
+      if (!allowDottedQuadAtEnd || index !== tokens.length - 1) {
+        return null;
+      }
+      const ipv4 = canonicalIpv4(token);
+      if (!ipv4) {
+        return null;
+      }
+      const octets = ipv4.split(".").map(Number);
+      hextets.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      continue;
+    }
+    if (!/^[0-9a-fA-F]{1,4}$/.test(token)) {
+      return null;
+    }
+    hextets.push(Number.parseInt(token, 16));
+  }
+  return hextets;
+}
+
+// Rate-limit key from cf-connecting-ip: the IPv4 address itself, or the
+// IPv6 /64 prefix (first four hextets). Returns null unless the value is
+// exactly one strictly valid address; IPv4-mapped forms therefore land in
+// the same ::/64 bucket, and a zone id ("%eth0") is dropped entirely.
+function rateLimitKey(raw) {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return null;
+  }
+  if (/[\s,]/.test(raw)) {
+    return null;
+  }
+  if (!raw.includes(":") && !raw.includes("[") && !raw.includes("]")) {
+    const ipv4 = canonicalIpv4(raw);
+    return ipv4 ? `v4:${ipv4}` : null;
+  }
+
+  let value = raw;
+  const startsBracket = value.startsWith("[");
+  const endsBracket = value.endsWith("]");
+  if (startsBracket || endsBracket) {
+    if (!startsBracket || !endsBracket) {
+      return null;
+    }
+    value = value.slice(1, -1);
+  }
+  if (value.includes("[") || value.includes("]")) {
+    return null;
+  }
+  const zoneIndex = value.indexOf("%");
+  if (zoneIndex !== -1) {
+    value = value.slice(0, zoneIndex);
+  }
+  if (value.length === 0) {
+    return null;
+  }
+
+  const sides = value.split("::");
+  if (sides.length > 2) {
+    return null;
+  }
+  let hextets;
+  if (sides.length === 2) {
+    const left = ipv6SideToHextets(
+      sides[0] === "" ? [] : sides[0].split(":"),
+      false,
+    );
+    const right = ipv6SideToHextets(
+      sides[1] === "" ? [] : sides[1].split(":"),
+      true,
+    );
+    if (!left || !right || left.length + right.length >= 8) {
+      return null;
+    }
+    hextets = [
+      ...left,
+      ...Array(8 - left.length - right.length).fill(0),
+      ...right,
+    ];
+  } else {
+    const all = ipv6SideToHextets(value.split(":"), true);
+    if (!all || all.length !== 8) {
+      return null;
+    }
+    hextets = all;
+  }
+  const prefix = hextets.slice(0, 4).map((hextet) => hextet.toString(16));
+  return `v6:${prefix.join(":")}/64`;
+}
+
+// The 429 contract: JSON + no-store + Retry-After: 60 + Vary: Origin always,
+// CORS (including Expose-Headers so browser JS can read Retry-After) only
+// for the exact allowed origin. The body carries no IP, key, code or secret.
+function rateLimitedResponse(origin) {
+  return tokenErrorResponse("rate_limited", "Too many requests.", 429, {
+    "Retry-After": "60",
+    Vary: "Origin",
+    ...(origin
+      ? {
+          "Access-Control-Allow-Origin": origin,
+          "Access-Control-Expose-Headers": "Retry-After",
+        }
+      : {}),
+  });
+}
+
+// Fail-open: a missing/broken limiter, a missing/invalid client IP, or any
+// result other than an explicit { success: false } lets the request
+// through. Never logs the key, an IP, or any header.
+async function isRateLimited(request, env) {
+  try {
+    const limiter = env?.RATE_LIMITER;
+    if (!limiter || typeof limiter.limit !== "function") {
+      return false;
+    }
+    const key = rateLimitKey(request.headers.get("cf-connecting-ip"));
+    if (!key) {
+      return false;
+    }
+    const result = await limiter.limit({ key });
+    return result?.success === false;
+  } catch {
+    return false;
+  }
+}
+
 // The exact media type before any "; charset=..." parameter, lowercased.
 function mediaTypeOf(headerValue) {
   if (typeof headerValue !== "string") {
@@ -535,11 +682,19 @@ export default {
     if (!origin) {
       return serverMisconfigured();
     }
+    if (requestOrigin !== null && requestOrigin !== origin) {
+      return originNotAllowed();
+    }
+
+    // Rate limiting sits after the foreign-Origin gate (a cross-origin
+    // request never spends the victim IP's quota) and before credentials,
+    // the body, and the Content-Type check. A request with no Origin is
+    // rate limited here first and only then rejected as origin_required.
+    if (await isRateLimited(request, env)) {
+      return rateLimitedResponse(requestOrigin === origin ? origin : null);
+    }
     if (requestOrigin === null) {
       return originRequired();
-    }
-    if (requestOrigin !== origin) {
-      return originNotAllowed();
     }
 
     const headers = {

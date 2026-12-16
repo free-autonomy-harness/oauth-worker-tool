@@ -19,6 +19,59 @@ function environment(overrides = {}) {
   };
 }
 
+// Offline RATE_LIMITER mock: records every limit() input, optionally throws,
+// and otherwise returns the given result (or result(input) for a function).
+function rateLimiter(result, { throws = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    binding: {
+      async limit(input) {
+        calls.push(input);
+        if (throws) {
+          throw new Error("limiter down");
+        }
+        return typeof result === "function" ? result(input) : result;
+      },
+    },
+  };
+}
+
+function rateLimitedEnvironment(binding, overrides = {}) {
+  return environment({ RATE_LIMITER: binding, ...overrides });
+}
+
+// POST for the rate-limit tests, with a cf-connecting-ip header (pass
+// ip: null to omit it, origin: null to omit Origin).
+function rateLimitRequest({
+  origin = ALLOWED_ORIGIN,
+  ip = "203.0.113.7",
+  path = "/exchange",
+  contentType = "application/json",
+  body = "{}",
+} = {}) {
+  const headers = {};
+  if (origin !== null) {
+    headers.Origin = origin;
+  }
+  if (ip !== null) {
+    headers["cf-connecting-ip"] = ip;
+  }
+  if (contentType !== null) {
+    headers["Content-Type"] = contentType;
+  }
+  return new Request(`https://worker.test${path}`, {
+    method: "POST",
+    headers,
+    body,
+  });
+}
+
+const RATE_LIMITED_BODY = {
+  error: "rate_limited",
+  error_description: "Too many requests.",
+};
+
 function exchangeRequest(
   body,
   origin = ALLOWED_ORIGIN,
@@ -1531,4 +1584,503 @@ test("error responses from an allowed origin keep CORS headers", async (t) => {
     assertCors(response, ALLOWED_ORIGIN);
     assertNoStore(response);
   }
+});
+
+test("rate limit T1-T3: missing, throwing, and non-denying bindings fail open", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const missingFields = {
+    error: "code_and_redirect_uri_required",
+    error_description: "code and redirect_uri are required.",
+  };
+
+  // T1: no RATE_LIMITER binding at all -> the request proceeds (400, not 429/500).
+  let response = await worker.fetch(rateLimitRequest(), environment());
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), missingFields);
+
+  // A binding without a limit() function also fails open.
+  response = await worker.fetch(
+    rateLimitRequest(),
+    environment({ RATE_LIMITER: {} }),
+  );
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), missingFields);
+
+  // T2: the binding throws -> fail-open, after exactly one attempted call.
+  const throwing = rateLimiter(null, { throws: true });
+  response = await worker.fetch(
+    rateLimitRequest(),
+    rateLimitedEnvironment(throwing.binding),
+  );
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), missingFields);
+  assert.deepEqual(throwing.calls, [{ key: "v4:203.0.113.7" }]);
+
+  // T3: only an explicit { success: false } blocks.
+  for (const result of [undefined, { success: "no" }, { success: true }]) {
+    const limiter = rateLimiter(result);
+    response = await worker.fetch(
+      rateLimitRequest(),
+      rateLimitedEnvironment(limiter.binding),
+    );
+    assert.equal(response.status, 400, JSON.stringify(result));
+    assert.deepEqual(await response.json(), missingFields);
+    assert.deepEqual(limiter.calls, [{ key: "v4:203.0.113.7" }]);
+  }
+
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T4: a denying limiter rejects before the body or Content-Type is read", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const denying = rateLimiter({ success: false });
+  let pulls = 0;
+  // One chunk is buffered up front, so pull() only fires if something
+  // actually reads the body (Node's Request construction alone must not).
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("{}"));
+    },
+    pull() {
+      pulls += 1;
+      throw new Error("body must not be read");
+    },
+  });
+  // No Content-Type at all: a 429 here proves the limiter runs before both
+  // the media-type check and any body read.
+  const streamed = new Request("https://worker.test/exchange", {
+    method: "POST",
+    headers: { Origin: ALLOWED_ORIGIN, "cf-connecting-ip": "203.0.113.7" },
+    body: stream,
+    duplex: "half",
+  });
+
+  const response = await worker.fetch(
+    streamed,
+    rateLimitedEnvironment(denying.binding),
+  );
+  assert.equal(response.status, 429);
+  assert.deepEqual(await response.json(), RATE_LIMITED_BODY);
+  assert.equal(pulls, 0);
+  assert.deepEqual(denying.calls, [{ key: "v4:203.0.113.7" }]);
+  assert.equal(fetchMock.calls.length, 0);
+
+  // An allowing limiter lets the request reach the Content-Type check (415),
+  // having consumed exactly one unit of quota.
+  const allowing = rateLimiter({ success: true });
+  const unsupported = await worker.fetch(
+    rateLimitRequest({ contentType: "text/plain" }),
+    rateLimitedEnvironment(allowing.binding),
+  );
+  assert.equal(unsupported.status, 415);
+  assert.deepEqual(allowing.calls, [{ key: "v4:203.0.113.7" }]);
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T5/T9: a foreign Origin is 403 and never reaches the limiter", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  for (const result of [{ success: true }, { success: false }]) {
+    const limiter = rateLimiter(result);
+    const response = await worker.fetch(
+      rateLimitRequest({ origin: "https://attacker.example.com" }),
+      rateLimitedEnvironment(limiter.binding),
+    );
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {
+      error: "origin_not_allowed",
+      error_description: "Origin is not allowed.",
+    });
+    assertNoStore(response);
+    assertNoCors(response);
+    assert.equal(response.headers.get("Retry-After"), null);
+    assert.deepEqual(limiter.calls, []);
+  }
+
+  // A broken ALLOWED_ORIGIN still fails closed (500) before the limiter.
+  const denying = rateLimiter({ success: false });
+  const misconfigured = await worker.fetch(
+    rateLimitRequest(),
+    rateLimitedEnvironment(denying.binding, { ALLOWED_ORIGIN: "*" }),
+  );
+  assert.equal(misconfigured.status, 500);
+  assert.deepEqual(denying.calls, []);
+
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T6/T22: an allowing limiter is called exactly once, before credentials", async (t) => {
+  const fetchMock = mockFetch(() =>
+    jsonResponse({ access_token: "gho_rate_limit_token" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const limiter = rateLimiter({ success: true });
+  const response = await worker.fetch(
+    rateLimitRequest({
+      body: JSON.stringify({
+        code: "oauth-code",
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+      }),
+    }),
+    rateLimitedEnvironment(limiter.binding),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(limiter.calls, [{ key: "v4:203.0.113.7" }]);
+  assert.equal(fetchMock.calls.length, 1);
+
+  // The limiter runs before the GitHub-credentials check: an allowing
+  // limiter with a missing secret still ends at 500, with one call made,
+  // and a denying limiter answers 429 instead of 500.
+  const allowing = rateLimiter({ success: true });
+  const noSecret = await worker.fetch(
+    rateLimitRequest(),
+    rateLimitedEnvironment(allowing.binding, {
+      GITHUB_CLIENT_SECRET: undefined,
+    }),
+  );
+  assert.equal(noSecret.status, 500);
+  assert.deepEqual(allowing.calls, [{ key: "v4:203.0.113.7" }]);
+
+  const denying = rateLimiter({ success: false });
+  const deniedFirst = await worker.fetch(
+    rateLimitRequest(),
+    rateLimitedEnvironment(denying.binding, {
+      GITHUB_CLIENT_SECRET: undefined,
+    }),
+  );
+  assert.equal(deniedFirst.status, 429);
+  assert.deepEqual(denying.calls, [{ key: "v4:203.0.113.7" }]);
+  assert.equal(fetchMock.calls.length, 1);
+});
+
+test("rate limit T7: denying with the exact Origin returns the exact 429 contract", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const denying = rateLimiter({ success: false });
+  const response = await worker.fetch(
+    rateLimitRequest(),
+    rateLimitedEnvironment(denying.binding),
+  );
+
+  assert.equal(response.status, 429);
+  assert.deepEqual(await response.json(), RATE_LIMITED_BODY);
+  assert.deepEqual(Object.fromEntries(response.headers), {
+    "access-control-allow-origin": ALLOWED_ORIGIN,
+    "access-control-expose-headers": "Retry-After",
+    "cache-control": "no-store",
+    "content-type": "application/json; charset=utf-8",
+    "retry-after": "60",
+    vary: "Origin",
+  });
+  assert.deepEqual(denying.calls, [{ key: "v4:203.0.113.7" }]);
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T8: denying without Origin returns 429 without CORS; allowing keeps origin_required", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const denying = rateLimiter({ success: false });
+  const denied = await worker.fetch(
+    rateLimitRequest({ origin: null }),
+    rateLimitedEnvironment(denying.binding),
+  );
+  assert.equal(denied.status, 429);
+  assert.deepEqual(await denied.json(), RATE_LIMITED_BODY);
+  assert.deepEqual(Object.fromEntries(denied.headers), {
+    "cache-control": "no-store",
+    "content-type": "application/json; charset=utf-8",
+    "retry-after": "60",
+    vary: "Origin",
+  });
+  assert.deepEqual(denying.calls, [{ key: "v4:203.0.113.7" }]);
+
+  // Not rate limited: the PR A missing-Origin rejection still applies,
+  // after exactly one limiter call and with no CORS headers.
+  const allowing = rateLimiter({ success: true });
+  const allowed = await worker.fetch(
+    rateLimitRequest({ origin: null }),
+    rateLimitedEnvironment(allowing.binding),
+  );
+  assert.equal(allowed.status, 403);
+  assert.deepEqual(await allowed.json(), {
+    error: "origin_required",
+    error_description: "Origin header is required.",
+  });
+  assertNoCors(allowed);
+  assert.equal(allowed.headers.get("Retry-After"), null);
+  assert.deepEqual(allowing.calls, [{ key: "v4:203.0.113.7" }]);
+
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T10-T13: non-POST token routes, health, and unknown paths are not limited", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const denying = rateLimiter({ success: false });
+  const env = rateLimitedEnvironment(denying.binding);
+  const ipHeaders = {
+    Origin: ALLOWED_ORIGIN,
+    "cf-connecting-ip": "203.0.113.7",
+  };
+
+  // T10: GET on a token path -> 405.
+  const method = await worker.fetch(
+    new Request("https://worker.test/exchange", {
+      method: "GET",
+      headers: ipHeaders,
+    }),
+    env,
+  );
+  assert.equal(method.status, 405);
+  assert.equal(method.headers.get("Allow"), "POST, OPTIONS");
+
+  // T11: OPTIONS preflight -> 204.
+  const preflight = await worker.fetch(
+    new Request("https://worker.test/exchange", {
+      method: "OPTIONS",
+      headers: ipHeaders,
+    }),
+    env,
+  );
+  assert.equal(preflight.status, 204);
+
+  // T12: health endpoints -> 200.
+  for (const path of ["/health", "/healthz"]) {
+    const health = await worker.fetch(
+      new Request(`https://worker.test${path}`, {
+        headers: { "cf-connecting-ip": "203.0.113.7" },
+      }),
+      env,
+    );
+    assert.equal(health.status, 200, path);
+  }
+
+  // T13: unknown path -> 404.
+  const unknown = await worker.fetch(
+    rateLimitRequest({ path: "/nope" }),
+    env,
+  );
+  assert.equal(unknown.status, 404);
+
+  assert.deepEqual(denying.calls, []);
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T14: strict IPv6/IPv4 parsing and /64 bucket keys", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  // [cf-connecting-ip, expected limiter key]. A null key means the value
+  // is missing/unparseable: the limiter must not be called at all and the
+  // request proceeds fail-open (see T15/T16).
+  const cases = [
+    ["203.0.113.7", "v4:203.0.113.7"],
+    ["203.0.113.007", null],
+    ["2001:DB8:0:1:aaaa:bbbb:cccc:dddd", "v6:2001:db8:0:1/64"],
+    ["2001:db8:0:1::1", "v6:2001:db8:0:1/64"],
+    ["2001:0db8:0000:0001::", "v6:2001:db8:0:1/64"],
+    ["2001:db8::1", "v6:2001:db8:0:0/64"],
+    ["::1", "v6:0:0:0:0/64"],
+    ["::", "v6:0:0:0:0/64"],
+    ["::192.0.2.1", "v6:0:0:0:0/64"],
+    ["::ffff:192.0.2.1", "v6:0:0:0:0/64"],
+    ["::ffff:0:192.0.2.1", "v6:0:0:0:0/64"],
+    ["fe80::1%eth0", "v6:fe80:0:0:0/64"],
+    ["fe80::1%eth1", "v6:fe80:0:0:0/64"],
+    ["[2001:db8::1]", "v6:2001:db8:0:0/64"],
+    ["[2001:db8::1", null],
+    ["2001:db8::1]", null],
+    ["2001:db8::1::2", null],
+    ["2001:db8:::1", null],
+    [":::", null],
+    ["1:2:3:4:5:6:7", null],
+    ["1:2:3:4:5:6:7:8:9", null],
+    ["1:2:3:4:5:6:192.0.2.1", "v6:1:2:3:4/64"],
+    ["1:2:3:4:5:6:192.0.2.1:7", null],
+    ["192.0.2.1::", null],
+    ["2001:db8::g", null],
+    ["[]", null],
+    ["not-an-ip", null],
+    ["", null],
+    [null, null],
+  ];
+
+  for (const [ip, expectedKey] of cases) {
+    const allowing = rateLimiter({ success: true });
+    const response = await worker.fetch(
+      rateLimitRequest({ ip }),
+      rateLimitedEnvironment(allowing.binding),
+    );
+    assert.equal(response.status, 400, String(ip));
+    assert.deepEqual(
+      allowing.calls,
+      expectedKey === null ? [] : [{ key: expectedKey }],
+      String(ip),
+    );
+  }
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T15/T16: invalid or missing IPs fail open without calling the limiter", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const missingFields = {
+    error: "code_and_redirect_uri_required",
+    error_description: "code and redirect_uri are required.",
+  };
+
+  // Allowing limiter: with no usable key the limiter is never called and
+  // the request proceeds to normal validation (400 here, not 429).
+  for (const ip of ["203.0.113.007", "garbage", null]) {
+    const allowing = rateLimiter({ success: true });
+    const response = await worker.fetch(
+      rateLimitRequest({ ip }),
+      rateLimitedEnvironment(allowing.binding),
+    );
+    assert.equal(response.status, 400, String(ip));
+    assert.deepEqual(await response.json(), missingFields, String(ip));
+    assert.deepEqual(allowing.calls, [], String(ip));
+  }
+
+  // Denying limiter: a missing/unparseable cf-connecting-ip has no key, so
+  // the limiter is not called and the request still passes through (400).
+  for (const ip of ["203.0.113.007", "garbage", null]) {
+    const denying = rateLimiter({ success: false });
+    const response = await worker.fetch(
+      rateLimitRequest({ ip }),
+      rateLimitedEnvironment(denying.binding),
+    );
+    assert.equal(response.status, 400, String(ip));
+    assert.deepEqual(await response.json(), missingFields, String(ip));
+    assert.deepEqual(denying.calls, [], String(ip));
+  }
+
+  // With no binding at all the limiter likewise stays fail-open (T1).
+  const noBinding = await worker.fetch(
+    rateLimitRequest({ ip: null }),
+    environment(),
+  );
+  assert.equal(noBinding.status, 400);
+
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T17-T19: zone ids, case/leading zeros, and mapped forms share a key", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const groups = [
+    {
+      expected: "v6:fe80:0:0:0/64",
+      ips: ["fe80::1%eth0", "fe80::1%eth1", "fe80::1"],
+    },
+    {
+      expected: "v6:2001:db8:0:1/64",
+      ips: [
+        "2001:DB8:0:1:aaaa:bbbb:cccc:dddd",
+        "2001:0db8:0000:0001::",
+        "2001:db8:0:1::1",
+      ],
+    },
+    {
+      expected: "v6:0:0:0:0/64",
+      ips: ["::ffff:0:192.0.2.1", "::192.0.2.1", "::ffff:192.0.2.1"],
+    },
+  ];
+
+  for (const { expected, ips } of groups) {
+    for (const ip of ips) {
+      const allowing = rateLimiter({ success: true });
+      const response = await worker.fetch(
+        rateLimitRequest({ ip }),
+        rateLimitedEnvironment(allowing.binding),
+      );
+      assert.equal(response.status, 400, ip);
+      assert.deepEqual(allowing.calls, [{ key: expected }], ip);
+    }
+  }
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T20: the 429 response and logs contain no IP, key, code, token, or secret", async (t) => {
+  const fetchMock = mockFetch(
+    jsonResponse({ access_token: "gho_token_that_must_never_appear" }),
+  );
+  t.after(() => fetchMock.restore());
+
+  const originalConsole = {
+    log: console.log,
+    info: console.info,
+    warn: console.warn,
+    error: console.error,
+    debug: console.debug,
+  };
+  const logged = [];
+  for (const level of Object.keys(originalConsole)) {
+    console[level] = (...args) => logged.push(args);
+  }
+  t.after(() => {
+    for (const [level, original] of Object.entries(originalConsole)) {
+      console[level] = original;
+    }
+  });
+
+  const secretCode = "oauth-code-that-must-never-be-logged";
+  const denying = rateLimiter({ success: false });
+  const response = await worker.fetch(
+    rateLimitRequest({
+      ip: "203.0.113.7",
+      body: JSON.stringify({
+        code: secretCode,
+        redirect_uri: FAH_CONSOLE_CALLBACK_URL,
+      }),
+    }),
+    rateLimitedEnvironment(denying.binding),
+  );
+
+  assert.equal(response.status, 429);
+  const text = await response.text();
+  const headerText = JSON.stringify(Object.fromEntries(response.headers));
+  const loggedText = JSON.stringify(logged);
+  for (const needle of [
+    "203.0.113.7",
+    "v4:203.0.113.7",
+    secretCode,
+    CLIENT_SECRET,
+    "gho_token_that_must_never_appear",
+  ]) {
+    assert.equal(text.includes(needle), false, needle);
+    assert.equal(headerText.includes(needle), false, needle);
+    assert.equal(loggedText.includes(needle), false, needle);
+  }
+  assert.deepEqual(logged, []);
+  assert.equal(fetchMock.calls.length, 0);
+});
+
+test("rate limit T21: the limit applies on every token-path alias", async (t) => {
+  const fetchMock = mockFetch(jsonResponse({ access_token: "unexpected" }));
+  t.after(() => fetchMock.restore());
+
+  const denying = rateLimiter({ success: false });
+  for (const path of ["/exchange", "/exchange/", "/token", "/token/"]) {
+    denying.calls.length = 0;
+    const response = await worker.fetch(
+      rateLimitRequest({ path }),
+      rateLimitedEnvironment(denying.binding),
+    );
+    assert.equal(response.status, 429, path);
+    assert.deepEqual(await response.json(), RATE_LIMITED_BODY);
+    assert.deepEqual(denying.calls, [{ key: "v4:203.0.113.7" }], path);
+  }
+  assert.equal(fetchMock.calls.length, 0);
 });

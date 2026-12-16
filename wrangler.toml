@@ -9,3 +9,18 @@ workers_dev = true
 # The exact production browser origin (https only, no trailing slash, no
 # path, no wildcard). [vars] changes only take effect on the next deploy.
 ALLOWED_ORIGIN = "https://free-autonomy-harness.github.io"
+
+# The ratelimits block must stay after the whole [vars] block above: TOML
+# assigns every key to the most recent table header. namespace_id is not a
+# secret, but it is owner-chosen and shared account-wide, so a collision
+# means a shared counter with another Worker. The value committed here is a
+# provisional placeholder in valid format only: before deploying, the owner
+# must replace it with a checked unique positive safe integer (the
+# documentation example 1001 is not used without a real collision check).
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "918273645"
+
+  [ratelimits.simple]
+  limit = 20
+  period = 60

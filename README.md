@@ -35,7 +35,11 @@ code=github-oauth-code&redirect_uri=https%3A%2F%2Ffree-autonomy-harness.github.i
 The request must send an `Origin` header that exactly matches
 `ALLOWED_ORIGIN`: a missing header is `403 {"error":"origin_required"}` and any
 other value - including `Origin: null` - is
-`403 {"error":"origin_not_allowed"}`. The check runs before the body is read.
+`403 {"error":"origin_not_allowed"}`. A foreign Origin is `403`, and the per-IP
+limit can be `429`, before the body is read: a foreign Origin never consumes
+rate-limit quota, and a `429` is returned before the body or `Content-Type`
+are touched. A request with no `Origin` is rate limited the same way (a `429`
+without CORS headers) and is otherwise rejected `403 origin_required`.
 
 `Content-Type` is required and must be exactly `application/json`,
 `application/x-www-form-urlencoded`, or an `application/*+json` type (parameters
@@ -97,8 +101,24 @@ The Worker's own error codes:
 | `403` | `origin_not_allowed` | `Origin` does not exactly match `ALLOWED_ORIGIN` (or is `null`). |
 | `413` | `payload_too_large` | Body exceeds 8192 bytes. |
 | `415` | `unsupported_media_type` | `Content-Type` is not allowlisted. |
+| `429` | `rate_limited` | Too many requests: per-IP limit exceeded on a `POST` token path. Carries `Retry-After: 60`. |
 | `500` | `server_misconfigured` | `ALLOWED_ORIGIN` is invalid, or GitHub credentials are missing. |
 | `502` | `github_unavailable` / `github_invalid_response` / `github_upstream_error` | GitHub could not be reached or answered unusably. |
+
+Rate limiting applies only to `POST` requests on the token paths
+(`/exchange`, `/exchange/`, `/token`, `/token/`), after the foreign-Origin
+check and before credentials, the body, and `Content-Type` are read; `GET`,
+`OPTIONS`, health, and unknown routes are never limited. The key is the
+`cf-connecting-ip` header (the only trusted source; forwarded headers are
+ignored): an IPv4 address as-is, or an IPv6 `/64` prefix (`v6:<h0>:<h1>:<h2>:<h3>/64`),
+with IPv4-mapped forms folded into the same `::/64` bucket and zone ids
+(`%eth0`) dropped. A missing or unparseable address has no key: the limiter
+is not called and the request proceeds (fail-open). The nominal limit
+is 20 requests per 60 seconds per key; the Cloudflare counter is approximate
+and per-location, so the point at which `429` starts can be slightly above
+or below 20. The limiter also fails open: with no `RATE_LIMITER` binding, or
+if the limiter throws or returns anything other than `{success: false}`, the
+request proceeds.
 
 Clients that sent no `Origin` header, or relied on the old fallback parsing of
 unrecognised `Content-Type`s, are now rejected (`403` / `415`): this hardening
@@ -126,19 +146,33 @@ variants must send `Origin` exactly equal to `ALLOWED_ORIGIN`; anything else is
 `403` before the body is read. Preflight requests are accepted only when the
 request `Origin` matches exactly. `POST` responses from an allowed browser
 origin include the matching `Access-Control-Allow-Origin` header - including
-error responses (`400`, `413`, `415`, `500`, `502`) - as do `404` responses for
+error responses (`400`, `413`, `415`, `429`, `500`, `502`) - as do `404` responses for
 unknown routes when the origin is allowed. `403` origin errors never carry CORS
-headers.
+headers. A `429` for the exact allowed origin additionally carries
+`Access-Control-Expose-Headers: Retry-After`, so browser JavaScript can read
+`Retry-After`; a `429` for a request without `Origin` carries no CORS headers
+at all. Every `429` carries `Vary: Origin`, `Cache-Control: no-store`, and
+`Retry-After: 60`.
 
 ## Configuration
 
-The Worker needs three environment values. Only one of them is plain text:
+The Worker needs three environment values and one rate-limit binding. Only
+one of the environment values is plain text:
 
 | Variable | Set via | Notes |
 |---|---|---|
 | `GITHUB_CLIENT_ID` | Worker secret (`wrangler secret put`) | GitHub OAuth App client ID. Never commit it. |
 | `GITHUB_CLIENT_SECRET` | Worker secret (`wrangler secret put`) | GitHub OAuth App client secret. Never commit it. |
 | `ALLOWED_ORIGIN` | `[vars]` in `wrangler.toml` | The exact browser origin allowed to call the Worker: one canonical `https` origin (or an `http://localhost` origin in local development), no path, trailing slash, wildcard or comma list. |
+| `RATE_LIMITER` | `[[ratelimits]]` in `wrangler.toml` | Simple rate limiter: nominally 20 requests per 60 seconds per key (IPv4 address or IPv6 `/64`), approximate and per-location. Fails open when the binding is missing or broken, or when `cf-connecting-ip` is missing/unparseable (no key, limiter not called). |
+
+The committed `namespace_id` in the `[[ratelimits]]` block is a provisional
+placeholder in valid format (a positive safe integer, not the documentation
+example `1001`): namespaces are shared across the whole Cloudflare account,
+so before deploying, the owner must replace it with a checked unique value
+(for example by confirming it appears in no other Worker's `wrangler.toml`
+in the account); a collision would silently share one counter with another
+Worker.
 
 `wrangler.toml` commits the production origin
 `ALLOWED_ORIGIN = "https://free-autonomy-harness.github.io"` (not a secret).
@@ -181,8 +215,10 @@ dependencies. `test/config.test.js` additionally pins the shape of
 `compatibility_date`, `workers_dev`, exactly one `[vars]` entry
 (`ALLOWED_ORIGIN` pinned to the production origin
 `https://free-autonomy-harness.github.io` and validated as a single `https`
-origin), no secret assignments, and `.gitignore`
-coverage for `.dev.vars` / `.wrangler/`.
+origin), exactly one `RATE_LIMITER` ratelimits block after `[vars]` with a
+positive safe-integer `namespace_id` (not the documentation example `1001`)
+and numeric `limit = 20` / `period = 60`, no secret assignments, and
+`.gitignore` coverage for `.dev.vars` / `.wrangler/`.
 
 ```sh
 npm test
@@ -196,8 +232,9 @@ node --check test/config.test.js
 Deploy is an operator-run step (this repository never deploys itself and
 contains no production secrets). Run every command below from the repository
 root. Wrangler is invoked via `npx` — no dependency is added to
-`package.json`; the first run may download it. Requires Node.js >= 20 and a
-Cloudflare account allowed to manage Workers.
+`package.json`; the first run may download it. Requires Node.js >= 20,
+Wrangler >= 4.36.0 (check with `npx wrangler --version`; the ratelimits
+binding needs it), and a Cloudflare account allowed to manage Workers.
 
 1. Authenticate Wrangler (interactive browser login; do not paste tokens
    into shell history or commit them):
@@ -214,7 +251,9 @@ Cloudflare account allowed to manage Workers.
    ```
 
 3. Confirm `ALLOWED_ORIGIN` in `wrangler.toml` is the exact production
-   origin (no trailing slash, no wildcard):
+   origin (no trailing slash, no wildcard), and replace the provisional
+   ratelimits `namespace_id` placeholder with the checked owner-chosen
+   value (see Configuration) before deploying:
 
    ```toml
    [vars]
@@ -293,4 +332,7 @@ Cloudflare account allowed to manage Workers.
   by `npx wrangler rollback <version-id>`.
 
 The Worker sends the client ID and secret only to GitHub's OAuth token
-endpoint. It does not log credentials, OAuth codes, or access tokens.
+endpoint. It does not log credentials, OAuth codes, or access tokens. A `429`
+response and the logs contain no client IP, rate-limit key, OAuth code,
+access token, or client secret; a successful exchange returns the access
+token to the caller by contract.
